@@ -5,6 +5,15 @@
 #   make clean
 #
 #   make upload-servo-test   flash servo_test.c (move the servo by keyboard)
+#   make upload-top-us-test  flash top_us_test.c (print top sensor distances)
+#   make upload-fan-test     flash fan_test.c (drive the fans by keyboard)
+#
+# Arduino-library version (arduino_code/hovercraft, servo_test, fan_test, top_us_test):
+#   make arduino                         build arduino_code/hovercraft with arduino-cli
+#   make upload-arduino                  build and flash arduino_code/hovercraft
+#   make upload-arduino SKETCH=fan_test  same for a test sketch
+#   (or open the sketch folder in the Arduino IDE: board "Arduino Nano",
+#    processor "ATmega328P (Old Bootloader)")
 
 MCU     := atmega328p
 F_CPU   := 16000000UL
@@ -31,7 +40,7 @@ CFLAGS  := -std=c11 -Os -Wall -Wextra -mmcu=$(MCU) -DF_CPU=$(F_CPU) \
            -ffunction-sections -fdata-sections -MMD -MP
 LDFLAGS := -mmcu=$(MCU) -Wl,--gc-sections
 
-.PHONY: all upload monitor clean servo-test upload-servo-test
+.PHONY: all upload monitor clean arduino upload-arduino servo-test upload-servo-test top-us-test upload-top-us-test fan-test upload-fan-test
 
 all: $(TARGET).hex
 	$(SIZE) -C --mcu=$(MCU) $(TARGET).elf
@@ -57,6 +66,18 @@ servo-test:
 upload-servo-test:
 	$(MAKE) TARGET=build/servo_test SOURCES=servo_test.c upload
 
+top-us-test:
+	$(MAKE) TARGET=build/top_us_test SOURCES=top_us_test.c all
+
+upload-top-us-test:
+	$(MAKE) TARGET=build/top_us_test SOURCES=top_us_test.c upload
+
+fan-test:
+	$(MAKE) TARGET=build/fan_test SOURCES=fan_test.c all
+
+upload-fan-test:
+	$(MAKE) TARGET=build/fan_test SOURCES=fan_test.c upload
+
 # Shows the board's output and sends each key you press. Ctrl+C exits and
 # restores the terminal settings.
 monitor:
@@ -69,6 +90,20 @@ monitor:
 	trap 'exit 0' INT TERM; \
 	stty -icanon -echo; \
 	cat > "$(PORT)"
+
+# ---- Arduino-library version ----
+ARDUINO_CLI ?= $(or $(shell command -v arduino-cli),/opt/arduino-ide/resources/app/lib/backend/resources/arduino-cli)
+ARDUINO_CFG := $(if $(wildcard $(HOME)/.arduinoIDE/arduino-cli.yaml),--config-file $(HOME)/.arduinoIDE/arduino-cli.yaml)
+SKETCH ?= hovercraft
+SKETCH_DIR := arduino_code/$(SKETCH)
+# BAUD=57600 = old Nano bootloader, BAUD=115200 = new one (same switch as above)
+FQBN ?= arduino:avr:nano:cpu=$(if $(filter 115200,$(BAUD)),atmega328,atmega328old)
+
+arduino:
+	$(ARDUINO_CLI) $(ARDUINO_CFG) compile --fqbn $(FQBN) --build-path build/arduino/$(SKETCH) $(SKETCH_DIR)
+
+upload-arduino: arduino
+	$(ARDUINO_CLI) $(ARDUINO_CFG) upload --fqbn $(FQBN) -p $(PORT) --input-dir build/arduino/$(SKETCH) $(SKETCH_DIR)
 
 clean:
 	$(RM) -r build

@@ -121,9 +121,9 @@ static void help(void)
 
 int main(void)
 {
-    /* fans off: thrust PD6, lift PD5 */
-    DDRD  |= _BV(PD6) | _BV(PD5);
-    PORTD &= (uint8_t)~(_BV(PD6) | _BV(PD5));
+    /* fans off: thrust PD5 (P3), lift PD4 + PD7 (P17/P18), unused PD6 (P4) */
+    DDRD  |= _BV(PD7) | _BV(PD6) | _BV(PD5) | _BV(PD4);
+    PORTD &= (uint8_t)~(_BV(PD7) | _BV(PD6) | _BV(PD5) | _BV(PD4));
 
     uart_init();
     servo_init();

@@ -18,12 +18,16 @@
  *
  * Wiring (Controller_connectors_pinout_1_12.pdf, hardware v3.11):
  *   Front ultrasonic  P6   Echo = PD2 (INT0), Trig = PB3
+ *   Top ultrasonic    P13  Echo = PD3 (INT1), Trig = PB5 (also the Nano's LED)
  *   Servo             P9   PB1 (OC1A), 200 ohm series resistor on the board
- *   Thrust fan        P4   PD6 (OC0A, "PWM1")
- *   Lift fan          P3   PD5 (OC0B, "PWM2")
+ *   Thrust fan        P3   PD5 (OC0B, "PWM2")
+ *   Lift fan          P17  on/off only. The pinout PDF is unclear whether P17
+ *                          is switched by PD4 or PD7, so both are driven
+ *                          together: the fan works on P17 or P18.
+ *   (P4 / PD6 is not used: its connector is loose. Held low.)
  *
  * Timers:
- *   Timer0  fan PWM (about 977 Hz)
+ *   Timer0  thrust fan PWM (about 977 Hz)
  *   Timer1  servo pulse, 20 ms period, 0.5 us resolution
  *   Timer2  1 ms system tick (also gives 4 us timing for the echo pulse)
  *
@@ -50,6 +54,11 @@
 #define WALL_CM           40      /* start a scan when a wall is this close   */
 #define WALL_HITS         2       /* readings in a row needed to believe it   */
 #define NO_ECHO_CM        400     /* value used when nothing is in range      */
+#define TOP_US_ENABLED    0       /* 1 = use the top sensor (P13) to stop at the bar.
+                                   * 0 while no working sensor is plugged in: a
+                                   * floating echo pin reads as fake "bar" hits. */
+#define BAR_CM            50      /* top sensor: something this close = bar   */
+#define BAR_HITS          2       /* top readings in a row needed to stop     */
 
 #define SERVO_CENTRE      90
 #define SERVO_TRIM        (-7)    /* fan points straight at servo 83: measured 2026-11-25 */
@@ -58,7 +67,7 @@
 
 #define THRUST_CRUISE     200     /* fan duty, 0-255                          */
 #define THRUST_TURN       160
-#define LIFT_DUTY         255     /* set to 0 if someone else's code runs lift */
+#define LIFT_DUTY         255     /* any value > 0 = fully on (P17 is on/off); 0 = off */
 
 #define PING_PERIOD_MS    60      /* gap between pings (echoes need to die out) */
 #define PING_TIMEOUT_MS   40      /* give up on an echo after this long       */
@@ -157,32 +166,33 @@ static void uart_number(uint16_t n)
 
 static void fans_init(void)
 {
-    DDRD |= _BV(PD6) | _BV(PD5);
-    PORTD &= (uint8_t)~(_BV(PD6) | _BV(PD5));
-    /* Fast PWM, prescaler 64. Outputs are connected only while duty > 0. */
+    DDRD |= _BV(PD7) | _BV(PD6) | _BV(PD5) | _BV(PD4);
+    PORTD &= (uint8_t)~(_BV(PD7) | _BV(PD6) | _BV(PD5) | _BV(PD4));
+    /* Fast PWM, prescaler 64. Thrust output (OC0B) connected only while duty > 0. */
     TCCR0A = _BV(WGM01) | _BV(WGM00);
     TCCR0B = _BV(CS01) | _BV(CS00);
 }
 
+/* Thrust fan on P3 (PD5 / OC0B). */
 static void thrust_set(uint8_t duty)
 {
     if (duty == 0) {
-        TCCR0A &= (uint8_t)~_BV(COM0A1);   /* pin back to plain low = fully off */
-    }
-    else {
-        OCR0A = duty;
-        TCCR0A |= _BV(COM0A1);
-    }
-}
-
-static void lift_set(uint8_t duty)
-{
-    if (duty == 0) {
-        TCCR0A &= (uint8_t)~_BV(COM0B1);
+        TCCR0A &= (uint8_t)~_BV(COM0B1);   /* pin back to plain low = fully off */
     }
     else {
         OCR0B = duty;
         TCCR0A |= _BV(COM0B1);
+    }
+}
+
+/* Lift fan on P17 (or P18): PD4 and PD7 together. On/off only. */
+static void lift_set(uint8_t duty)
+{
+    if (duty == 0) {
+        PORTD &= (uint8_t)~(_BV(PD4) | _BV(PD7));
+    }
+    else {
+        PORTD |= _BV(PD4) | _BV(PD7);
     }
 }
 
@@ -239,8 +249,34 @@ ISR(INT0_vect)
     }
 }
 
+/* Top sensor (P13): same stopwatch on INT1. */
+static volatile uint32_t g_top_start_us = 0;
+static volatile uint32_t g_top_width_us = 0;
+static volatile uint8_t  g_top_done = 0;
+
+ISR(INT1_vect)
+{
+    uint32_t now = micros_locked();
+    if (PIND & _BV(PD3)) {
+        g_top_start_us = now;
+    }
+    else {
+        g_top_width_us = now - g_top_start_us;
+        g_top_done = 1;
+    }
+}
+
 static uint8_t  g_ping_waiting = 0;
 static uint32_t g_ping_sent_ms = 0;
+static uint8_t  g_top_waiting = 0;
+static uint32_t g_top_sent_ms = 0;
+
+/* Only one sensor pings at a time, so one can't hear the other's echo. */
+static uint8_t us_line_quiet(void)
+{
+    uint8_t echo_bits = TOP_US_ENABLED ? (_BV(PD2) | _BV(PD3)) : _BV(PD2);
+    return !g_ping_waiting && !g_top_waiting && !(PIND & echo_bits);
+}
 
 static void us_init(void)
 {
@@ -249,6 +285,14 @@ static void us_init(void)
     DDRD &= (uint8_t)~_BV(PD2);          /* echo = input */
     EICRA |= _BV(ISC00);                  /* INT0 on any edge */
     EIMSK |= _BV(INT0);
+
+#if TOP_US_ENABLED
+    DDRB |= _BV(PB5);                    /* top trig = output, low */
+    PORTB &= (uint8_t)~_BV(PB5);
+    DDRD &= (uint8_t)~_BV(PD3);          /* top echo = input */
+    EICRA |= _BV(ISC10);                  /* INT1 on any edge */
+    EIMSK |= _BV(INT1);
+#endif
 }
 
 /* Throw away any ping in progress (used after the servo moves). */
@@ -268,7 +312,7 @@ static uint8_t us_update(uint16_t* cm)
 
     if (!g_ping_waiting) {
         /* wait for the gap, and never ping while the echo line is still high */
-        if (now - g_ping_sent_ms >= PING_PERIOD_MS && !(PIND & _BV(PD2))) {
+        if (now - g_ping_sent_ms >= PING_PERIOD_MS && us_line_quiet()) {
             cli();
             g_echo_done = 0;
             sei();
@@ -302,6 +346,46 @@ static uint8_t us_update(uint16_t* cm)
     return 0;
 }
 
+/* Same as us_update(), for the top sensor on P13. */
+static uint8_t top_us_update(uint16_t* cm)
+{
+    uint32_t now = millis_now();
+
+    if (!g_top_waiting) {
+        if (now - g_top_sent_ms >= PING_PERIOD_MS && us_line_quiet()) {
+            cli();
+            g_top_done = 0;
+            sei();
+            PORTB |= _BV(PB5);
+            _delay_us(10);
+            PORTB &= (uint8_t)~_BV(PB5);
+            g_top_sent_ms = now;
+            g_top_waiting = 1;
+        }
+        return 0;
+    }
+
+    if (g_top_done) {
+        uint32_t width;
+        uint16_t d;
+        cli();
+        width = g_top_width_us;
+        g_top_done = 0;
+        sei();
+        g_top_waiting = 0;
+        d = (uint16_t)(width / 58UL);
+        *cm = (d == 0 || d > NO_ECHO_CM) ? NO_ECHO_CM : d;
+        return 1;
+    }
+
+    if (now - g_top_sent_ms >= PING_TIMEOUT_MS) {
+        g_top_waiting = 0;
+        *cm = NO_ECHO_CM;
+        return 1;
+    }
+    return 0;
+}
+
 static uint16_t median3(uint16_t a, uint16_t b, uint16_t c)
 {
     if (a > b) { uint16_t t = a; a = b; b = t; }
@@ -312,10 +396,29 @@ static uint16_t median3(uint16_t a, uint16_t b, uint16_t c)
 
 /* ------------------- hooks for the rest of the team ------------------ */
 
-/* Rachel: return 1 when the upward sensor sees the bar. */
+/* Top sensor (P13) looks up. Pings on its own schedule, taking turns with
+ * the front sensor. Returns 1 once BAR_HITS readings in a row are closer
+ * than BAR_CM. Called every pass of control_step() except in WAIT. */
+static uint8_t g_bar_hits = 0;
+
 static uint8_t bar_detected(void)
 {
-    return 0;
+    uint16_t cm;
+    if (!TOP_US_ENABLED) {
+        return 0;
+    }
+    if (top_us_update(&cm)) {
+        if (cm < BAR_CM) {
+            if (g_bar_hits < 255) g_bar_hits++;
+            uart_text("top ");
+            uart_number(cm);
+            uart_text("\r\n");
+        }
+        else {
+            g_bar_hits = 0;
+        }
+    }
+    return g_bar_hits >= BAR_HITS;
 }
 
 /* Keep an angle difference in -180..+180. */
