@@ -25,6 +25,15 @@
 #define IMU_STEER_LIMIT   20.0f // keeps the front US looking ahead
 #define IMU_STEER_SIGN    1     // -1 if it steers the wrong way
 
+// Spin brake: when the craft turns faster than IMU_SPIN_RATE, IMU_Steer() stops
+// holding the heading and only fights the rotation, with a much bigger servo
+// angle, until it is back under IMU_SPIN_CLEAR. Heading hold alone (+/-20 deg)
+// can't stop a spin.
+#define IMU_SPIN_RATE   90.0f   // deg/s: faster than this = spinning
+#define IMU_SPIN_CLEAR  25.0f   // deg/s: slow enough again
+#define IMU_SPIN_KD     0.5f    // servo degrees per deg/s while braking
+#define IMU_SPIN_LIMIT  60.0f   // max servo correction while braking
+
 #define IMU_STILL_RANGE 4.0f    // deg/s allowed during calibration
 
 // Bump (wall impact) detector: horizontal acceleration, smoothed to ignore
@@ -54,6 +63,7 @@ static float    up[3] = { 0, 0, 1 };      // gravity direction (unit vector)
 static float    dt_sample = 0.01f;        // measured during calibration
 static float    yaw = 0;
 static float    yaw_rate = 0;
+static uint8_t  spinning = 0;           // spin brake active
 static float    target = 0;
 static float    integral = 0;
 static uint32_t last_poll_ms = 0;
@@ -340,7 +350,23 @@ void IMU_Update(void) {
     fails = 0;
     last_sample_ms = now;
     if (calibrated) Accel_Update();
+
+    // Spin brake on / off (with a gap between the two speeds so it doesn't flicker)
+    if (calibrated) {
+        if (!spinning && fabsf(yaw_rate) > IMU_SPIN_RATE) {
+            spinning = 1;
+        }
+        else if (spinning && fabsf(yaw_rate) < IMU_SPIN_CLEAR) {
+            spinning = 0;
+            integral = 0;
+            // Overshot by a lot: the shortest way back to the old target would
+            // mean turning round the long way, so keep the heading it stopped at.
+            if (fabsf(IMU_HeadingError()) > 90.0f) target = yaw;
+        }
+    }
 }
+
+uint8_t IMU_Spinning(void) { return spinning; }
 
 float   IMU_Yaw(void) { return yaw; }
 float   IMU_Target(void) { return target; }
@@ -366,6 +392,14 @@ float IMU_Steer(void) {
     float dt = (now - last_steer_ms) / 1000.0f;
     last_steer_ms = now;
     if (!connected || !calibrated) return 0;
+
+    // Spinning: ignore the heading, only brake the rotation
+    if (spinning) {
+        float b = IMU_STEER_SIGN * (-IMU_SPIN_KD * yaw_rate);
+        if (b > IMU_SPIN_LIMIT)  b = IMU_SPIN_LIMIT;
+        if (b < -IMU_SPIN_LIMIT) b = -IMU_SPIN_LIMIT;
+        return b;
+    }
 
     float error = IMU_HeadingError();
 

@@ -332,6 +332,7 @@ static uint16_t g_scan_cm[SCAN_COUNT];
 static uint8_t  g_turn_angle = SERVO_CENTRE;
 static float    g_scan_yaw = 0.0f;        /* heading when the scan started */
 static bool     g_imu_ready = false;
+static bool     g_spin_logged = false;   /* "SPIN brake" printed once per spin */
 static uint32_t g_peak_log_ms = 0;        /* last "peak" line printed */
 
 static void enter(State state)
@@ -437,6 +438,15 @@ static void control_step()
 
     case ST_CRUISE:
         servo_write(heading_hold_angle());
+        if (IMU_ENABLED && IMU_Spinning()) {
+            /* braking a spin: the front sensor points everywhere, so ignore it */
+            if (!g_spin_logged) { LOG(F("SPIN brake\r\n")); g_spin_logged = true; }
+            g_wall_hits = 0;
+            us_restart();
+            IMU_Bumped();                 /* throw away bumps from the spin */
+            break;
+        }
+        g_spin_logged = false;
         if (sonar_update(g_front, cm)) {
             LOG(F("front ")); LOG(cm); LOG(F("\r\n"));
             if (cm == NO_ECHO_CM) {
@@ -475,6 +485,15 @@ static void control_step()
         break;
 
     case ST_SCAN:
+        if (IMU_ENABLED && IMU_Spinning()) {
+            /* thrust is off in SCAN, so nothing can stop a spin here */
+            LOG(F("SCAN stopped: spinning\r\n"));
+            thrust_set(THRUST_CRUISE);
+            g_wall_hits = 0;
+            us_restart();
+            enter(ST_CRUISE);
+            break;
+        }
         if (in_state < g_state_wait_ms) {
             us_restart();                 /* servo still moving: no pings yet */
             break;
@@ -511,6 +530,7 @@ static void control_step()
         break;
 
     case ST_RECENTRE:
+        servo_write(heading_hold_angle());   /* brakes a spin right after the turn */
         if (in_state >= g_state_wait_ms) {
             thrust_set(THRUST_CRUISE);
             g_wall_hits = 0;
