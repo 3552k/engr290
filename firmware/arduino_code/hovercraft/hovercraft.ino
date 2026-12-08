@@ -16,7 +16,8 @@
  *             servo (which carries the sensor) is within SENSOR_TRUST_DEG of straight
  *   SCAN      wall ahead: cut thrust and lift, sweep the sensor across SCAN_ANGLES,
  *             remember the distance at each angle
- *   TURN      lock a new heading 90 deg to the side the fixed plan says
+ *   TURN      lock a new heading 90 deg (180 for a LEFT U-turn, LEFT_UTURN_180)
+ *             to the side the fixed plan says
  *             (UTURN_PLAN_RIGHT_FIRST: right, left, right...; the scan is not used) and
  *             turn to it (servo hard over), ignoring the front sensor, until the
  *             IMU says the turn is done, or after TURN_TIMEOUT_MS as a safety
@@ -65,18 +66,18 @@
 /* ------------------------------ tuning ------------------------------ */
 /* All of these are starting guesses. Tune them on the real craft.      */
 
-#define WALL_CM           50      /* start a scan when a wall is this close. Lanes are
+#define WALL_CM           60      /* start a scan when a wall is this close. Lanes are
                                    * 50-55 cm wide: stop about half a lane from the end
                                    * wall so a 90 deg turn lines up with the gap. Raise
                                    * it if the craft glides into the wall.       */
-#define WALL_CM_DOWNHILL  95      /* same, on the lanes driven back toward the start
+#define WALL_CM_DOWNHILL  90      /* same, on the lanes driven back toward the start
                                    * (heading 180). The floor slopes down that way, so
                                    * the craft is faster and needs to stop earlier. */
 #define UTURN_PLAN_RIGHT_FIRST 1  /* U-turn sides are fixed, not chosen by the scan:
                                    * 1 = right, left, right, left...  0 = left first.
                                    * The scan still runs and prints, but its result
                                    * is not used.                               */
-#define CROSS_WALL_CM     25      /* crossing the gap after the first 90 deg turn: stop
+#define CROSS_WALL_CM     35      /* crossing the gap after the first 90 deg turn: stop
                                    * this close to the wall ahead, then turn again */
 #define CROSS_MAX_MS      3000    /* crossing: turn again after this long even if the
                                    * wall was never seen (so it can't get stuck there) */
@@ -120,8 +121,12 @@
 #define PING_PERIOD_MS    60      /* gap between pings (echoes need to die out) */
 #define PING_TIMEOUT_MS   40      /* give up on an echo after this long       */
 #define TURN_TIMEOUT_MS   4000    /* safety: end a turn even if the IMU never says done */
+#define LEFT_UTURN_180    1       /* 1 = a LEFT U-turn is one straight 180 deg turn (no
+                                   * gap crossing: it got stuck on the wall there).
+                                   * 0 = 90, cross, 90 like the right U-turns.   */
+#define TURN_180_TIMEOUT_MS 7000  /* safety timeout for the one-piece 180       */
 #define TURN_SERVO_RIGHT  130     /* servo angle while turning right / left     */
-#define TURN_SERVO_LEFT   40
+#define TURN_SERVO_LEFT   30
 #define START_DELAY_MS    2000    /* hands clear before the fans start        */
 #define RUN_LIMIT_MS      120000UL /* course time limit: 2 minutes            */
 
@@ -444,12 +449,18 @@ static void start_scan(const __FlashStringHelper* why)
 }
 
 /* Lock a new heading 90 deg to one side and turn to it, servo hard over. */
-static void start_turn(bool right)
+static uint16_t g_turn_timeout_ms = TURN_TIMEOUT_MS;   /* for the turn in progress */
+
+/* Lock a new heading quarters x 90 deg to one side (1 = 90, 2 = 180) and turn
+ * to it, servo hard over. */
+static void start_turn(bool right, uint8_t quarters)
 {
-    g_heading = (uint8_t)((g_heading + (right ? 1 : 3)) & 3);
+    g_heading = (uint8_t)((g_heading + (right ? quarters : 4 - quarters)) & 3);
+    g_turn_timeout_ms = (quarters == 2) ? TURN_180_TIMEOUT_MS : TURN_TIMEOUT_MS;
     lock_heading(g_heading);
     g_turn_angle = right ? TURN_SERVO_RIGHT : TURN_SERVO_LEFT;
-    LOG(F("TURN ")); LOG(right ? F("right") : F("left"));
+    LOG(F("TURN ")); LOG(quarters == 2 ? F("180 ") : F(""));
+    LOG(right ? F("right") : F("left"));
     LOG(F(" to heading ")); LOG(heading_deg(g_heading));
     LOG(F(", yaw ")); LOG(IMU_Yaw()); LOG(F("\r\n"));
     aim(g_turn_angle);
@@ -488,8 +499,13 @@ static void finish_scan()
     LOG(F(" (not used), U-turn ")); LOG(g_uturn_count);
     LOG(right ? F(": right\r\n") : F(": left\r\n"));
     g_turn_right = right;
-    start_turn(right);
-    g_crossing = true;                    /* first half: next comes the gap crossing */
+    if (!right && LEFT_UTURN_180) {
+        start_turn(false, 2);             /* whole U-turn in one go: no crossing */
+    }
+    else {
+        start_turn(right, 1);
+        g_crossing = true;                /* first half: next comes the gap crossing */
+    }
 }
 
 static void control_step()
@@ -522,7 +538,11 @@ static void control_step()
         bool spinning = IMU_Spinning();
         if (g_was_spinning && !spinning
             && fabsf(wrap180(IMU_Target() - heading_deg(g_heading))) > 1.0f) {
-            g_heading = (uint8_t)(((int8_t)lroundf(IMU_Yaw() / 90.0f) + 4) & 3);
+            /* Mid-turn (a 180 can still be more than 90 deg short) keep the
+             * turn's own target; otherwise snap to the nearest lane direction. */
+            if (g_state != ST_TURN) {
+                g_heading = (uint8_t)(((int8_t)lroundf(IMU_Yaw() / 90.0f) + 4) & 3);
+            }
             lock_heading(g_heading);
             LOG(F("heading re-locked to ")); LOG(heading_deg(g_heading)); LOG(F("\r\n"));
         }
@@ -674,8 +694,8 @@ static void control_step()
         /* Keep turning, ignoring the front sensor, until the IMU says the craft
          * is close to the new locked heading. */
         if ((IMU_ENABLED ? IMU_TurnFinished() : in_state >= NO_IMU_TURN_MS)
-            || in_state >= TURN_TIMEOUT_MS) {
-            if (in_state >= TURN_TIMEOUT_MS) {
+            || in_state >= g_turn_timeout_ms) {
+            if (in_state >= g_turn_timeout_ms) {
                 LOG(F("turn timeout\r\n"));
             }
             aim(SERVO_CENTRE);
@@ -695,7 +715,7 @@ static void control_step()
 
     case ST_HALT:
         if (in_state >= HALT_MS) {
-            start_turn(g_turn_right);     /* same side again: 180 deg in total */
+            start_turn(g_turn_right, 1);  /* same side again: 180 deg in total */
         }
         break;
 
