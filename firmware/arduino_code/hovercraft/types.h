@@ -18,6 +18,6 @@ struct Sonar {
     uint32_t sent_ms;
 };
 
-enum State : uint8_t { ST_WAIT, ST_CRUISE, ST_SCAN, ST_TURN, ST_RECENTRE, ST_BAR_STOP, ST_HALT, ST_STOPPED };
+enum State : uint8_t { ST_WAIT, ST_CRUISE, ST_SCAN, ST_TURN, ST_RECENTRE, ST_BAR_STOP, ST_HALT, ST_PEEK, ST_STOPPED };
 
 #endif

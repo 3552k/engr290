@@ -70,13 +70,17 @@
                                    * 50-55 cm wide: stop about half a lane from the end
                                    * wall so a 90 deg turn lines up with the gap. Raise
                                    * it if the craft glides into the wall.       */
-#define WALL_CM_DOWNHILL  90      /* same, on the lanes driven back toward the start
-                                   * (heading 180). The floor slopes down that way, so
-                                   * the craft is faster and needs to stop earlier. */
+#define WALL_CM_DOWNHILL_FIRST 90 /* the FIRST downhill lane (after U-turn 1) only:
+                                   * FULL STOP here, lift AND thrust cut on the first
+                                   * reading under it (no gliding on the slope).  */
+#define WALL_CM_LAST_LANE 20      /* the 2nd downhill (last lane): no early stop, it
+                                   * looks for the exit instead. Only this emergency
+                                   * limit, then it turns left into the exit anyway. */
 #define UTURN_PLAN_RIGHT_FIRST 1  /* U-turn sides are fixed, not chosen by the scan:
                                    * 1 = right, left, right, left...  0 = left first.
                                    * The scan still runs and prints, but its result
                                    * is not used.                               */
+#define CROSS_WALL_CM_FIRST 60    /* the crossing of U-turn 1 (after the first uphill) */
 #define CROSS_WALL_CM     35      /* crossing the gap after the first 90 deg turn: stop
                                    * this close to the wall ahead, then turn again */
 #define CROSS_MAX_MS      3000    /* crossing: turn again after this long even if the
@@ -90,10 +94,48 @@
 #define SENSOR_TRUST_DEG  15      /* CRUISE: front readings count normally while the servo
                                    * is within this of straight (the sensor turns with
                                    * it, and a turned sensor can see a side wall) */
+#define LOOK_TRUST_DEG    10      /* From the 2nd U-turn on (after the left 180): front
+                                   * readings only count while the SENSOR points within
+                                   * this of the lane = craft heading error + servo angle.
+                                   * Stops side walls looking like the end wall right after
+                                   * the 180. The 1st lane and U-turn keep the servo-only
+                                   * check above (that version is the one that worked). */
+#define LOOK_TRUST_DOWNHILL 20    /* downhill lanes (heading 180): allow more. The heading
+                                   * hold works hard there, and side walls are already
+                                   * caught by the closing check (CLOSING_DROP_CM). */
+#define LOOK_CLOSE_CM     15      /* ...a reading this short still counts within      */
+#define LOOK_CLOSE_MAX_DEG 25     /* ...this many degrees                              */
 #define TURNED_CLOSE_CM   25      /* CRUISE: with the servo turned further than that, a
                                    * reading still counts if it is this short: something
                                    * is right in front, stop before hitting it   */
 #define WALL_HITS         2       /* readings in a row needed to believe it   */
+#define CLOSING_DROP_CM   6       /* lanes: a reading under the wall limit only counts if
+                                   * the distance dropped at least this much over the
+                                   * last CLOSING_WINDOW_MS. The end wall gets closer as
+                                   * the craft drives at it; a side wall seen at an angle
+                                   * stays about the same, so it is ignored.     */
+#define CLOSING_WINDOW_MS 1000    /* compare with a reading at most this old...      */
+#define CLOSING_MIN_SPAN_MS 200   /* ...and at least this old (a shorter span is too
+                                   * little movement to tell). None found = can't tell
+                                   * = the reading counts.                       */
+#define CLOSING_SKIP_CM   20      /* ...except readings this short: right in front, stop
+                                   * anyway (also covers being pinned against the wall) */
+/* Last lane (the 2nd downhill, after U-turn 3): look left for the exit opening */
+#define PEEK_START_MS     500     /* start peeking this long into the lane        */
+#define PEEK_INTERVAL_MS  700     /* cruise this long between peeks               */
+#define PEEK_SERVO        40      /* servo angle for a peek: ~47 deg left of straight */
+#define OPENING_CM        100     /* peek reading over this (or no echo) = opening. The
+                                   * side wall reads ~35 cm at that angle.       */
+#define EXIT_WALL_CM      30      /* after turning into the exit: stop this close to a wall */
+#define EXIT_DRIVE_MS     3000    /* ...or after driving this long: run finished  */
+#define LANE_MIN_MS_DOWNHILL 0    /* same on the downhill lanes (heading 180): OFF. The
+                                   * craft is fast there and reached the wall before
+                                   * the timer ran out (2026-12-08).             */
+#define LANE_MIN_MS       1200    /* after a U-turn (and at the start) the craft is at the
+                                   * start of a 235 cm lane: it cannot be at the end wall
+                                   * yet, so ignore the front sensor this long. Lower it if
+                                   * the craft is fast enough to reach the wall sooner. */
+#define HIST_SIZE         16      /* readings remembered for the closing check (~1 s) */
 #define NO_ECHO_CM        400     /* value used when nothing is in range      */
 #define TOP_US_ENABLED    0       /* 1 = use the top sensor (P13) to stop at the bar.
                                    * 0 while no working sensor is plugged in: a
@@ -113,7 +155,8 @@
 #define SERVO_MAX_ANGLE   160
 
 #define THRUST_CRUISE     255     /* fan duty, 0-255                          */
-#define THRUST_TURN       255     /* LEFT 90 deg turn: full power */
+#define THRUST_TURN       215     /* LEFT turn (the one-piece 180): below full so it
+                                   * does not overshoot. 255 overshot, 190 too soft (2026-12-08). */
 #define THRUST_TURN_RIGHT 255     /* RIGHT 90 deg turn: full power */
 #define LIFT_DUTY         255     /* any value > 0 = fully on (P17 is on/off); 0 = off.
                                    * Off only during SCAN (and WAIT / STOPPED). */
@@ -125,8 +168,13 @@
                                    * gap crossing: it got stuck on the wall there).
                                    * 0 = 90, cross, 90 like the right U-turns.   */
 #define TURN_180_TIMEOUT_MS 7000  /* safety timeout for the one-piece 180       */
+#define TURN2_SERVO_RIGHT 100     /* 2nd 90 of a right U-turn (turning DOWN the downhill
+                                   * lane): gentler, it overturned ~90 deg at 130/255 */
+#define THRUST_TURN2_RIGHT 130
+#define TURN2_EARLY_DEG   45      /* soft turn ends this far short of south: the slope
+                                   * swings the tail the rest of the way          */
 #define TURN_SERVO_RIGHT  130     /* servo angle while turning right / left     */
-#define TURN_SERVO_LEFT   30
+#define TURN_SERVO_LEFT   35      /* 30 turned left too much (2026-12-07) */
 #define START_DELAY_MS    2000    /* hands clear before the fans start        */
 #define RUN_LIMIT_MS      120000UL /* course time limit: 2 minutes            */
 
@@ -395,6 +443,12 @@ static uint32_t g_state_start_ms = 0;
 static uint16_t g_state_wait_ms = 0;      /* servo settling time for this state */
 
 static uint8_t  g_wall_hits = 0;
+static uint16_t g_hist_cm[HIST_SIZE];     /* recent trusted front readings (closing check) */
+static uint32_t g_hist_ms[HIST_SIZE];
+static uint32_t g_lane_start_ms = 0;      /* when the current lane began (LANE_MIN_MS) */
+static bool     g_wall_confirmed = false; /* end wall already seen closing: stop re-checking */
+static uint8_t  g_hist_n = 0;             /* how many are stored */
+static uint8_t  g_hist_next = 0;          /* where the next one goes */
 static uint8_t  g_scan_index = 0;
 static uint8_t  g_scan_samples = 0;
 static uint16_t g_scan_sample[3];
@@ -404,6 +458,10 @@ static uint8_t  g_heading = 0;           /* locked heading: 0..3 = 0, 90, 180, 2
                                            * from the power-up heading (+ = right) */
 static bool     g_was_spinning = false;
 static bool     g_crossing = false;       /* CRUISE between the two halves of a U-turn */
+static bool     g_exiting = false;        /* turned into the exit: drive out, then stop */
+static uint32_t g_last_peek_ms = 0;       /* when the last peek ended */
+static uint8_t  g_peek_n = 0;             /* readings taken in this peek */
+static uint16_t g_peek_cm[2];
 static bool     g_turn_right = false;     /* side of the U-turn in progress */
 static uint8_t  g_uturn_count = 0;        /* U-turns started so far */
 static bool     g_imu_ready = false;
@@ -415,6 +473,8 @@ static void enter(State state)
     g_state = state;
     g_state_start_ms = millis();
     if (state == ST_CRUISE) {
+        g_hist_n = 0;                     /* closing check starts fresh */
+        g_wall_confirmed = false;
         LOG(F("CRUISE\r\n"));
     }
 }
@@ -450,6 +510,8 @@ static void start_scan(const __FlashStringHelper* why)
 
 /* Lock a new heading 90 deg to one side and turn to it, servo hard over. */
 static uint16_t g_turn_timeout_ms = TURN_TIMEOUT_MS;   /* for the turn in progress */
+static bool     g_turn_soft = false;     /* turn in progress is the soft 2nd 90 */
+static bool     g_second_half = false;   /* the next start_turn is a U-turn's 2nd 90 */
 
 /* Lock a new heading quarters x 90 deg to one side (1 = 90, 2 = 180) and turn
  * to it, servo hard over. */
@@ -458,14 +520,17 @@ static void start_turn(bool right, uint8_t quarters)
     g_heading = (uint8_t)((g_heading + (right ? quarters : 4 - quarters)) & 3);
     g_turn_timeout_ms = (quarters == 2) ? TURN_180_TIMEOUT_MS : TURN_TIMEOUT_MS;
     lock_heading(g_heading);
-    g_turn_angle = right ? TURN_SERVO_RIGHT : TURN_SERVO_LEFT;
-    LOG(F("TURN ")); LOG(quarters == 2 ? F("180 ") : F(""));
+    bool soft = right && g_second_half;   /* turning down the downhill lane */
+    g_second_half = false;
+    g_turn_soft = soft;
+    g_turn_angle = soft ? TURN2_SERVO_RIGHT : right ? TURN_SERVO_RIGHT : TURN_SERVO_LEFT;
+    LOG(F("TURN ")); LOG(quarters == 2 ? F("180 ") : soft ? F("(soft) ") : F(""));
     LOG(right ? F("right") : F("left"));
     LOG(F(" to heading ")); LOG(heading_deg(g_heading));
     LOG(F(", yaw ")); LOG(IMU_Yaw()); LOG(F("\r\n"));
     aim(g_turn_angle);
     lift_set(LIFT_DUTY);                  /* back up for the turn */
-    thrust_set(right ? THRUST_TURN_RIGHT : THRUST_TURN);
+    thrust_set(soft ? THRUST_TURN2_RIGHT : right ? THRUST_TURN_RIGHT : THRUST_TURN);
     enter(ST_TURN);
 }
 
@@ -477,6 +542,30 @@ static void start_halt(const __FlashStringHelper* why)
     lift_set(0);
     g_crossing = false;
     enter(ST_HALT);
+}
+
+/* The last lane: 2nd downhill (heading 180, after U-turn 3), not yet exiting. */
+static bool exit_lane()
+{
+    return g_heading == 2 && g_uturn_count >= 3 && !g_crossing && !g_exiting;
+}
+
+/* Turn left 90 into the exit, then drive out (CRUISE with g_exiting). */
+static void start_exit(const __FlashStringHelper* why)
+{
+    LOG(F("EXIT (")); LOG(why); LOG(F(")\r\n"));
+    g_exiting = true;
+    start_turn(false, 1);
+}
+
+/* Last lane: thrust off, point the sensor left, take 2 readings (ST_PEEK). */
+static void start_peek()
+{
+    LOG(F("PEEK left\r\n"));
+    thrust_set(0);                        /* the fan swings left with the sensor */
+    g_peek_n = 0;
+    aim(PEEK_SERVO);
+    enter(ST_PEEK);
 }
 
 static void finish_scan()
@@ -532,17 +621,13 @@ static void control_step()
     }
 
     /* When the spin brake lets go after a big overshoot, the IMU driver sets its
-     * target to wherever the craft stopped. Put the lock back on the lane grid:
-     * the multiple of 90 deg nearest to where the craft points now. */
+     * target to wherever the craft stopped. Put the lock back on the PLANNED
+     * heading: the course is fixed, so an overshoot must be steered back, not
+     * adopted (snapping to the nearest 90 sent it down the wrong way). */
     if (IMU_ENABLED) {
         bool spinning = IMU_Spinning();
         if (g_was_spinning && !spinning
             && fabsf(wrap180(IMU_Target() - heading_deg(g_heading))) > 1.0f) {
-            /* Mid-turn (a 180 can still be more than 90 deg short) keep the
-             * turn's own target; otherwise snap to the nearest lane direction. */
-            if (g_state != ST_TURN) {
-                g_heading = (uint8_t)(((int8_t)lroundf(IMU_Yaw() / 90.0f) + 4) & 3);
-            }
             lock_heading(g_heading);
             LOG(F("heading re-locked to ")); LOG(heading_deg(g_heading)); LOG(F("\r\n"));
         }
@@ -570,6 +655,7 @@ static void control_step()
             lift_set(LIFT_DUTY);
             thrust_set(THRUST_CRUISE);
             g_heading = 0;                /* first lane: the power-up heading */
+            g_lane_start_ms = now;
             if (IMU_ENABLED) lock_heading(g_heading);
             g_wall_hits = 0;
             us_restart();
@@ -588,18 +674,42 @@ static void control_step()
             break;
         }
         g_spin_logged = false;
+        if (g_exiting && now - g_lane_start_ms >= EXIT_DRIVE_MS) {
+            stop_everything(F("finished"));
+            break;
+        }
+        if (exit_lane() && now - g_lane_start_ms >= PEEK_START_MS
+            && now - g_last_peek_ms >= PEEK_INTERVAL_MS) {
+            start_peek();
+            break;
+        }
         if (sonar_update(g_front, cm)) {
             /* The sensor turns with the servo. Right after a turn, or while the
              * heading hold steers hard, it looks at a side wall, not ahead. */
             int16_t off = (int16_t)g_servo_angle - (SERVO_CENTRE + LIFT_COMP_DEG);
             /* Crossing the gap is short and ends close to the wall, so there the
              * servo angle doesn't matter: only the settle time does. */
-            bool straight = off <= SENSOR_TRUST_DEG && off >= -SENSOR_TRUST_DEG;
-            bool close    = cm < TURNED_CLOSE_CM;   /* real reading, not no-echo */
+            /* Judge by where the sensor really points relative to the lane: the
+             * servo angle minus the craft's own heading error. A servo turned
+             * right to correct a craft angled left still looks down the lane. */
+            int16_t look = off - (IMU_ENABLED ? (int16_t)lroundf(IMU_HeadingError()) : 0);
+            int16_t alook = look < 0 ? -look : look;
+            int16_t tol = (g_heading == 2)     ? LOOK_TRUST_DOWNHILL  /* downhill lanes */
+                        : (g_uturn_count >= 2) ? LOOK_TRUST_DEG       /* after the left 180 */
+                        :                        SENSOR_TRUST_DEG;    /* first lane */
+            bool straight = alook <= tol;
+            bool close = (g_uturn_count >= 2)
+                ? (cm < LOOK_CLOSE_CM && alook <= LOOK_CLOSE_MAX_DEG)
+                : (cm < TURNED_CLOSE_CM);         /* real reading, not no-echo */
+            off = look;                           /* the log below shows this angle */
+            bool lane_young = !g_crossing && now - g_lane_start_ms
+                < (g_heading == 2 ? LANE_MIN_MS_DOWNHILL : LANE_MIN_MS);
             bool trusted = in_state >= (g_crossing ? CROSS_SETTLE_MS : CRUISE_SETTLE_MS)
+                && !lane_young
                 && (g_crossing || straight || close);
             LOG(F("front ")); LOG(cm);
-            if (!trusted)      { LOG(F(" ignored (servo ")); LOG(off); LOG(F(")\r\n")); }
+            if (lane_young)    { LOG(F(" ignored (lane start)\r\n")); }
+            else if (!trusted) { LOG(F(" ignored (servo ")); LOG(off); LOG(F(")\r\n")); }
             else if (!straight && !g_crossing) { LOG(F(" close, servo ")); LOG(off); LOG(F("\r\n")); }
             else               { LOG(F("\r\n")); }
             if (!trusted) {
@@ -614,23 +724,67 @@ static void control_step()
                  * echo means it's too close or the ping bounced off at an angle. */
                 if ((g_crossing || g_wall_hits > 0) && g_wall_hits < 255) g_wall_hits++;
             }
-            else if (cm < (g_crossing ? CROSS_WALL_CM
-                           : g_heading == 2 ? WALL_CM_DOWNHILL   /* heading 180: downhill */
-                           : WALL_CM)) {
-                if (g_wall_hits < 255) g_wall_hits++;
-            }
             else {
-                g_wall_hits = 0;
+                /* Closing check: compare with the oldest remembered reading that is
+                 * CLOSING_MIN_SPAN_MS..CLOSING_WINDOW_MS old. None = can't tell =
+                 * counts. Then remember this reading. */
+                bool closing = true;
+                int16_t drop = 0;
+                uint32_t span = 0;
+                uint8_t i = (uint8_t)((g_hist_next + HIST_SIZE - g_hist_n) % HIST_SIZE);  /* oldest */
+                for (uint8_t k = 0; k < g_hist_n; k++, i = (uint8_t)((i + 1) % HIST_SIZE)) {
+                    uint32_t age = now - g_hist_ms[i];
+                    if (age <= CLOSING_WINDOW_MS && age >= CLOSING_MIN_SPAN_MS) {
+                        drop = (int16_t)g_hist_cm[i] - (int16_t)cm;
+                        span = age;
+                        closing = drop >= CLOSING_DROP_CM;
+                        break;
+                    }
+                }
+                g_hist_cm[g_hist_next] = cm;
+                g_hist_ms[g_hist_next] = now;
+                g_hist_next = (uint8_t)((g_hist_next + 1) % HIST_SIZE);
+                if (g_hist_n < HIST_SIZE) g_hist_n++;
+
+                uint16_t limit = g_crossing ? (g_uturn_count <= 1 ? CROSS_WALL_CM_FIRST : CROSS_WALL_CM)
+                               : g_exiting  ? EXIT_WALL_CM
+                               : g_heading != 2 ? WALL_CM             /* uphill */
+                               : g_uturn_count <= 1 ? WALL_CM_DOWNHILL_FIRST
+                               : WALL_CM_LAST_LANE;
+                if (cm < limit && !g_crossing) {
+                    LOG(F("  drop ")); LOG(drop); LOG(F("/")); LOG(span); LOG(F("ms"));
+                    if (!g_wall_confirmed && !closing && cm >= CLOSING_SKIP_CM) {
+                        LOG(F(" side wall?"));
+                    }
+                    LOG(F("\r\n"));
+                }
+                if (cm < limit && (g_crossing || g_wall_confirmed || closing
+                                   || cm < CLOSING_SKIP_CM)) {
+                    g_wall_confirmed = true;      /* it's slowing down now: don't re-check */
+                    if (g_wall_hits < 255) g_wall_hits++;
+                }
+                else {
+                    if (cm >= limit) g_wall_confirmed = false;
+                    g_wall_hits = 0;
+                }
             }
             /* First close reading: cut thrust right away instead of pushing on
              * while the second reading confirms it. A clear reading turns it
              * back on (full power). */
             if (trusted) {
                 thrust_set(g_wall_hits == 0 ? THRUST_CRUISE : 0);
+                /* First downhill lane: full stop, not just thrust off. Drop onto
+                 * the skirt now; lift comes back if the next reading is clear. */
+                if (g_heading == 2 && g_uturn_count <= 1 && !g_crossing) {
+                    if (g_wall_hits == 1) { LOG(F("FULL STOP\r\n")); }
+                    lift_set(g_wall_hits == 0 ? LIFT_DUTY : 0);
+                }
             }
             if (g_wall_hits >= (g_crossing ? CROSS_HITS : WALL_HITS)) {
-                if (g_crossing) start_halt(F("wall"));
-                else            start_scan(F("wall"));
+                if (g_crossing)      start_halt(F("wall"));
+                else if (g_exiting)  stop_everything(F("finished: wall"));
+                else if (exit_lane()) start_exit(F("end wall, no opening seen"));
+                else                 start_scan(F("wall"));
                 break;
             }
         }
@@ -693,28 +847,80 @@ static void control_step()
     case ST_TURN:
         /* Keep turning, ignoring the front sensor, until the IMU says the craft
          * is close to the new locked heading. */
-        if ((IMU_ENABLED ? IMU_TurnFinished() : in_state >= NO_IMU_TURN_MS)
+        if ((IMU_ENABLED ? (IMU_TurnFinished()
+                            || (g_turn_soft && fabsf(IMU_HeadingError()) <= TURN2_EARLY_DEG))
+                         : in_state >= NO_IMU_TURN_MS)
             || in_state >= g_turn_timeout_ms) {
             if (in_state >= g_turn_timeout_ms) {
                 LOG(F("turn timeout\r\n"));
             }
             aim(SERVO_CENTRE);
+            if (g_crossing) {
+                /* Into the gap crossing: the turn's arc already carries the craft
+                 * toward the far wall, so coast while the servo comes back
+                 * instead of pushing on at turn thrust. */
+                thrust_set(0);
+                if (g_uturn_count <= 1) {
+                    /* U-turn 1: brake hard too, drop onto the skirt (lift off)
+                     * so the turn's momentum doesn't carry it into the wall. */
+                    lift_set(0);
+                    LOG(F("cross brake\r\n"));
+                }
+            }
             enter(ST_RECENTRE);
         }
         break;
 
     case ST_RECENTRE:
         servo_write(heading_hold_angle());   /* brakes a spin right after the turn */
+        /* Crossing: watch the far wall already while the servo comes back
+         * (it used to be blind here and in the settle time after). */
+        if (g_crossing && sonar_update(g_front, cm)) {
+            LOG(F("recentre front ")); LOG(cm); LOG(F("\r\n"));
+            uint16_t limit = g_uturn_count <= 1 ? CROSS_WALL_CM_FIRST : CROSS_WALL_CM;
+            if (cm < limit) {
+                start_halt(F("wall while recentring"));
+                break;
+            }
+        }
         if (in_state >= g_state_wait_ms) {
+            lift_set(LIFT_DUTY);          /* back up if the cross brake dropped it */
             thrust_set(THRUST_CRUISE);
             g_wall_hits = 0;
+            if (!g_crossing) g_lane_start_ms = now;   /* U-turn done: a new lane starts */
             us_restart();
             enter(ST_CRUISE);
         }
         break;
 
+    case ST_PEEK:
+        if (in_state < g_state_wait_ms) {
+            us_restart();                 /* servo still moving: no pings yet */
+            break;
+        }
+        if (sonar_update(g_front, cm)) {
+            g_peek_cm[g_peek_n++] = cm;
+            if (g_peek_n == 2) {
+                bool open = g_peek_cm[0] >= OPENING_CM && g_peek_cm[1] >= OPENING_CM;
+                LOG(F("peek ")); LOG(g_peek_cm[0]); LOG(F(" ")); LOG(g_peek_cm[1]);
+                LOG(open ? F(" OPEN\r\n") : F("\r\n"));
+                g_last_peek_ms = now;
+                if (open) {
+                    start_exit(F("opening"));
+                }
+                else {
+                    thrust_set(THRUST_CRUISE);
+                    g_wall_hits = 0;
+                    us_restart();
+                    enter(ST_CRUISE);     /* heading hold brings the servo back */
+                }
+            }
+        }
+        break;
+
     case ST_HALT:
         if (in_state >= HALT_MS) {
+            g_second_half = true;
             start_turn(g_turn_right, 1);  /* same side again: 180 deg in total */
         }
         break;
