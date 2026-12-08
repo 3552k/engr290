@@ -10,13 +10,29 @@
  *
  * Behaviour:
  *   WAIT      2 s start delay, fans off, IMU calibrated here
- *   CRUISE    hold heading (servo = 90 + LIFT_COMP_DEG + IMU_Steer()), ping the front sensor
- *   SCAN      wall ahead: cut thrust, sweep the sensor across SCAN_ANGLES,
+ *   CRUISE    drive the locked heading (servo = 90 + LIFT_COMP_DEG + IMU_Steer())
+ *             until the front sensor sees a wall closer than WALL_CM. Front
+ *             readings only count once CRUISE_SETTLE_MS has passed and while the
+ *             servo (which carries the sensor) is within SENSOR_TRUST_DEG of straight
+ *   SCAN      wall ahead: cut thrust and lift, sweep the sensor across SCAN_ANGLES,
  *             remember the distance at each angle
- *   TURN      steer toward the angle with the most room; ends when the IMU
- *             says the turn is done, or after TURN_TIMEOUT_MS as a safety
+ *   TURN      lock a new heading 90 deg to the side the fixed plan says
+ *             (UTURN_PLAN_RIGHT_FIRST: right, left, right...; the scan is not used) and
+ *             turn to it (servo hard over), ignoring the front sensor, until the
+ *             IMU says the turn is done, or after TURN_TIMEOUT_MS as a safety
  *   RECENTRE  straighten the servo, then back to CRUISE
- *   STOPPED   fans off (bar found, or time limit reached)
+ *   HALT      second half of a U-turn: after the first 90 deg turn the craft
+ *             crosses the gap until the wall ahead is CROSS_WALL_CM away (or
+ *             CROSS_MAX_MS has passed), stops for HALT_MS, then turns another
+ *             90 deg the SAME way without scanning: 180 deg in total
+ *
+ * Headings are always a multiple of 90 deg from the power-up heading (the
+ * course is a serpentine of straight lanes), so IMU errors don't add up from
+ * turn to turn. A U-turn at the end of a lane is two 90 deg turns: lane end ->
+ * SCAN -> 90 -> cross the gap -> HALT -> 90 the same way -> down the next lane.
+ *   BAR_STOP  bar overhead: fans off for BAR_STOP_MS, then back to CRUISE. Only
+ *             happens once: the top sensor is switched off after it
+ *   STOPPED   fans off (time limit reached)
  *
  * Wiring (Controller_connectors_pinout_1_12.pdf, hardware v3.11):
  *   Front ultrasonic  P6   Echo = D2 (PD2, INT0), Trig = D11 (PB3)
@@ -38,6 +54,8 @@
  *   - the front sensor is mounted on the servo and rotates with the thrust fan
  *   - servo 90 = straight ahead, larger angle = RIGHT (found on the craft;
  *     IMU_YAW_SIGN in imu.cpp is set to match)
+ *   - the craft is placed lined up with the first lane: that is heading 0
+ *   - the front sensor is low enough to see the 15 cm course walls
  */
 
 #include <Servo.h>
@@ -47,7 +65,33 @@
 /* ------------------------------ tuning ------------------------------ */
 /* All of these are starting guesses. Tune them on the real craft.      */
 
-#define WALL_CM           70      /* start a scan when a wall is this close   */
+#define WALL_CM           50      /* start a scan when a wall is this close. Lanes are
+                                   * 50-55 cm wide: stop about half a lane from the end
+                                   * wall so a 90 deg turn lines up with the gap. Raise
+                                   * it if the craft glides into the wall.       */
+#define WALL_CM_DOWNHILL  95      /* same, on the lanes driven back toward the start
+                                   * (heading 180). The floor slopes down that way, so
+                                   * the craft is faster and needs to stop earlier. */
+#define UTURN_PLAN_RIGHT_FIRST 1  /* U-turn sides are fixed, not chosen by the scan:
+                                   * 1 = right, left, right, left...  0 = left first.
+                                   * The scan still runs and prints, but its result
+                                   * is not used.                               */
+#define CROSS_WALL_CM     25      /* crossing the gap after the first 90 deg turn: stop
+                                   * this close to the wall ahead, then turn again */
+#define CROSS_MAX_MS      3000    /* crossing: turn again after this long even if the
+                                   * wall was never seen (so it can't get stuck there) */
+#define HALT_MS           500     /* fans off this long before the second 90 deg turn,
+                                   * so the craft stops gliding                  */
+#define CROSS_SETTLE_MS   150     /* crossing: shorter settle time, the gap is short */
+#define CROSS_HITS        1       /* crossing: one close reading (or no echo) is enough */
+#define CRUISE_SETTLE_MS  400     /* CRUISE: ignore the front sensor this long after
+                                   * a turn (the craft is still swinging round)  */
+#define SENSOR_TRUST_DEG  15      /* CRUISE: front readings count normally while the servo
+                                   * is within this of straight (the sensor turns with
+                                   * it, and a turned sensor can see a side wall) */
+#define TURNED_CLOSE_CM   25      /* CRUISE: with the servo turned further than that, a
+                                   * reading still counts if it is this short: something
+                                   * is right in front, stop before hitting it   */
 #define WALL_HITS         2       /* readings in a row needed to believe it   */
 #define NO_ECHO_CM        400     /* value used when nothing is in range      */
 #define TOP_US_ENABLED    0       /* 1 = use the top sensor (P13) to stop at the bar.
@@ -55,23 +99,29 @@
                                    * floating echo pin reads as fake "bar" hits. */
 #define BAR_CM            50      /* top sensor: something this close = bar   */
 #define BAR_HITS          2       /* top readings in a row needed to stop     */
+#define BAR_STOP_MS       2000    /* bar: fans off for this long, then carry on */
 
 #define SERVO_CENTRE      90
 #define SERVO_TRIM        (-7)    /* fan points straight at servo 83: measured 2026-11-25 */
-#define LIFT_COMP_DEG     (-6)    /* WAIT + CRUISE: steady servo offset that cancels the
-                                   * lift fan's spin. Negative = smaller servo angle.
-                                   * -20, then -12, then -6 once the IMU sign was fixed (2026-12-01).
+#define LIFT_COMP_DEG     (-3)    /* WAIT + CRUISE: steady servo offset that cancels the
+                                   * lift fan's spin. Negative = smaller servo angle (= left).
+                                   * -20, then -12, then -6 once the IMU sign was fixed (2026-12-01),
+                                   * then -3: -6 steered too far left (2026-12-06).
                                    * 0 = off. */
 #define SERVO_MIN_ANGLE   20      /* mechanical limits of the mount           */
 #define SERVO_MAX_ANGLE   160
 
 #define THRUST_CRUISE     255     /* fan duty, 0-255                          */
-#define THRUST_TURN       235
-#define LIFT_DUTY         255     /* any value > 0 = fully on (P17 is on/off); 0 = off */
+#define THRUST_TURN       255     /* LEFT 90 deg turn: full power */
+#define THRUST_TURN_RIGHT 255     /* RIGHT 90 deg turn: full power */
+#define LIFT_DUTY         255     /* any value > 0 = fully on (P17 is on/off); 0 = off.
+                                   * Off only during SCAN (and WAIT / STOPPED). */
 
 #define PING_PERIOD_MS    60      /* gap between pings (echoes need to die out) */
 #define PING_TIMEOUT_MS   40      /* give up on an echo after this long       */
-#define TURN_TIMEOUT_MS   3000    /* safety: end a turn even if the IMU never says done */
+#define TURN_TIMEOUT_MS   4000    /* safety: end a turn even if the IMU never says done */
+#define TURN_SERVO_RIGHT  130     /* servo angle while turning right / left     */
+#define TURN_SERVO_LEFT   40
 #define START_DELAY_MS    2000    /* hands clear before the fans start        */
 #define RUN_LIMIT_MS      120000UL /* course time limit: 2 minutes            */
 
@@ -81,12 +131,14 @@
 #define NO_IMU_TURN_MS    1000    /* turn length without the IMU: tune on the craft */
 
 /* Stuck-at-the-wall backups, CRUISE only (the front sensor is the main check) */
-#define BUMP_ENABLED      1       /* 1 = an IMU-detected impact starts a scan.
+#define BUMP_ENABLED      0       /* 1 = an IMU-detected impact starts a scan.
+                                   * Off: in 50 cm lanes the craft scrapes the side
+                                   * walls, and each scrape would start a scan.
                                    * Threshold is IMU_BUMP_G in imu.cpp; tune it
                                    * from the "peak" lines on the monitor. */
 #define BUMP_IGNORE_MS    500     /* ignore bumps this long after CRUISE starts
                                    * (thrust kicking in jolts the craft)       */
-#define CRUISE_MAX_MS     0       /* >0: scan anyway after this long in CRUISE
+#define CRUISE_MAX_MS    0       /* >0: scan anyway after this long in CRUISE
                                    * without seeing a wall. 0 = off.           */
 
 #define DEBUG_UART        1       /* 1 = print status at 9600 baud            */
@@ -283,12 +335,13 @@ static uint16_t median3(uint16_t a, uint16_t b, uint16_t c)
  * the front sensor. Returns true once BAR_HITS readings in a row are closer
  * than BAR_CM. Called every pass of control_step() except in WAIT. */
 static uint8_t g_bar_hits = 0;
+static bool    g_bar_done = false;        /* bar found once: top sensor off for the rest of the run */
 
 static bool bar_detected()
 {
     uint16_t cm;
-    if (!TOP_US_ENABLED) {
-        return false;
+    if (!TOP_US_ENABLED || g_bar_done) {
+        return false;                     /* no more top pings: the front sensor gets every slot */
     }
     if (sonar_update(g_top, cm)) {
         if (cm < BAR_CM) {
@@ -318,6 +371,18 @@ static int16_t heading_hold_angle()
     return (int16_t)lroundf((float)(SERVO_CENTRE + LIFT_COMP_DEG) + steer);   /* servo_write clamps */
 }
 
+/* Locked heading in degrees, -180..+180 (0 = power-up heading). */
+static float heading_deg(uint8_t h)
+{
+    return wrap180((float)h * 90.0f);
+}
+
+/* Point the IMU heading hold at heading h (0..3). */
+static void lock_heading(uint8_t h)
+{
+    IMU_SetTarget(wrap180(heading_deg(h) - IMU_Yaw()));
+}
+
 /* --------------------------- state machine --------------------------- */
 
 static State   g_state = ST_WAIT;
@@ -330,7 +395,12 @@ static uint8_t  g_scan_samples = 0;
 static uint16_t g_scan_sample[3];
 static uint16_t g_scan_cm[SCAN_COUNT];
 static uint8_t  g_turn_angle = SERVO_CENTRE;
-static float    g_scan_yaw = 0.0f;        /* heading when the scan started */
+static uint8_t  g_heading = 0;           /* locked heading: 0..3 = 0, 90, 180, 270 deg
+                                           * from the power-up heading (+ = right) */
+static bool     g_was_spinning = false;
+static bool     g_crossing = false;       /* CRUISE between the two halves of a U-turn */
+static bool     g_turn_right = false;     /* side of the U-turn in progress */
+static uint8_t  g_uturn_count = 0;        /* U-turns started so far */
 static bool     g_imu_ready = false;
 static bool     g_spin_logged = false;   /* "SPIN brake" printed once per spin */
 static uint32_t g_peak_log_ms = 0;        /* last "peak" line printed */
@@ -365,31 +435,61 @@ static void start_scan(const __FlashStringHelper* why)
 {
     LOG(F("SCAN (")); LOG(why); LOG(F(")\r\n"));
     thrust_set(0);
-    g_scan_yaw = IMU_Yaw();               /* scan angles are measured from here */
+    lift_set(0);                          /* craft settles on its skirt: stops it gliding into the wall */
+    g_crossing = false;
     g_scan_index = 0;
     g_scan_samples = 0;
     aim(SCAN_ANGLES[0]);
     enter(ST_SCAN);
 }
 
+/* Lock a new heading 90 deg to one side and turn to it, servo hard over. */
+static void start_turn(bool right)
+{
+    g_heading = (uint8_t)((g_heading + (right ? 1 : 3)) & 3);
+    lock_heading(g_heading);
+    g_turn_angle = right ? TURN_SERVO_RIGHT : TURN_SERVO_LEFT;
+    LOG(F("TURN ")); LOG(right ? F("right") : F("left"));
+    LOG(F(" to heading ")); LOG(heading_deg(g_heading));
+    LOG(F(", yaw ")); LOG(IMU_Yaw()); LOG(F("\r\n"));
+    aim(g_turn_angle);
+    lift_set(LIFT_DUTY);                  /* back up for the turn */
+    thrust_set(right ? THRUST_TURN_RIGHT : THRUST_TURN);
+    enter(ST_TURN);
+}
+
+/* Crossing done: fans off for a moment, then the second 90 deg turn. */
+static void start_halt(const __FlashStringHelper* why)
+{
+    LOG(F("HALT (")); LOG(why); LOG(F(")\r\n"));
+    thrust_set(0);
+    lift_set(0);
+    g_crossing = false;
+    enter(ST_HALT);
+}
+
 static void finish_scan()
 {
-    uint8_t best = 0;
-    for (uint8_t i = 1; i < SCAN_COUNT; i++) {
-        if (g_scan_cm[i] > g_scan_cm[best]) {
-            best = i;
+    /* The scan readings are only printed. The side comes from the fixed plan:
+     * the course always alternates, so right, left, right... (or left first).
+     * The new heading is locked 90 deg that way, on the lane grid. */
+    uint16_t right_cm = 0, left_cm = 0;
+    for (uint8_t i = 0; i < SCAN_COUNT; i++) {
+        if (SCAN_ANGLES[i] > SERVO_CENTRE) {
+            if (g_scan_cm[i] > right_cm) right_cm = g_scan_cm[i];
+        }
+        else {
+            if (g_scan_cm[i] > left_cm) left_cm = g_scan_cm[i];
         }
     }
-    g_turn_angle = SCAN_ANGLES[best];
-    LOG(F("TURN to ")); LOG(g_turn_angle); LOG(F("\r\n"));
-    /* Turn by (chosen - 90), measured from the heading at the start of the
-     * scan. With thrust off the craft can drift round during the scan, so
-     * subtract whatever it already rotated. */
-    IMU_SetTarget(wrap180((float)g_turn_angle - (float)SERVO_CENTRE
-        + g_scan_yaw - IMU_Yaw()));
-    aim(g_turn_angle);
-    thrust_set(THRUST_TURN);
-    enter(ST_TURN);
+    bool right = ((g_uturn_count & 1) == 0) == (UTURN_PLAN_RIGHT_FIRST != 0);
+    g_uturn_count++;
+    LOG(F("scan: R ")); LOG(right_cm); LOG(F(" / L ")); LOG(left_cm);
+    LOG(F(" (not used), U-turn ")); LOG(g_uturn_count);
+    LOG(right ? F(": right\r\n") : F(": left\r\n"));
+    g_turn_right = right;
+    start_turn(right);
+    g_crossing = true;                    /* first half: next comes the gap crossing */
 }
 
 static void control_step()
@@ -405,9 +505,28 @@ static void control_step()
         stop_everything(F("time limit"));
         return;
     }
-    if (g_state != ST_WAIT && bar_detected()) {
-        stop_everything(F("bar"));
+    if (g_state != ST_WAIT && g_state != ST_BAR_STOP && bar_detected()) {
+        LOG(F("BAR: stopping for ")); LOG(BAR_STOP_MS); LOG(F(" ms\r\n"));
+        thrust_set(0);
+        lift_set(0);
+        g_bar_done = true;                /* job done: top sensor off from now on */
+        g_top.waiting = false;            /* a ping left pending would block the front sensor */
+        enter(ST_BAR_STOP);
         return;
+    }
+
+    /* When the spin brake lets go after a big overshoot, the IMU driver sets its
+     * target to wherever the craft stopped. Put the lock back on the lane grid:
+     * the multiple of 90 deg nearest to where the craft points now. */
+    if (IMU_ENABLED) {
+        bool spinning = IMU_Spinning();
+        if (g_was_spinning && !spinning
+            && fabsf(wrap180(IMU_Target() - heading_deg(g_heading))) > 1.0f) {
+            g_heading = (uint8_t)(((int8_t)lroundf(IMU_Yaw() / 90.0f) + 4) & 3);
+            lock_heading(g_heading);
+            LOG(F("heading re-locked to ")); LOG(heading_deg(g_heading)); LOG(F("\r\n"));
+        }
+        g_was_spinning = spinning;
     }
 
     switch (g_state) {
@@ -430,6 +549,8 @@ static void control_step()
         if (in_state >= START_DELAY_MS) {
             lift_set(LIFT_DUTY);
             thrust_set(THRUST_CRUISE);
+            g_heading = 0;                /* first lane: the power-up heading */
+            if (IMU_ENABLED) lock_heading(g_heading);
             g_wall_hits = 0;
             us_restart();
             enter(ST_CRUISE);
@@ -448,24 +569,54 @@ static void control_step()
         }
         g_spin_logged = false;
         if (sonar_update(g_front, cm)) {
-            LOG(F("front ")); LOG(cm); LOG(F("\r\n"));
-            if (cm == NO_ECHO_CM) {
+            /* The sensor turns with the servo. Right after a turn, or while the
+             * heading hold steers hard, it looks at a side wall, not ahead. */
+            int16_t off = (int16_t)g_servo_angle - (SERVO_CENTRE + LIFT_COMP_DEG);
+            /* Crossing the gap is short and ends close to the wall, so there the
+             * servo angle doesn't matter: only the settle time does. */
+            bool straight = off <= SENSOR_TRUST_DEG && off >= -SENSOR_TRUST_DEG;
+            bool close    = cm < TURNED_CLOSE_CM;   /* real reading, not no-echo */
+            bool trusted = in_state >= (g_crossing ? CROSS_SETTLE_MS : CRUISE_SETTLE_MS)
+                && (g_crossing || straight || close);
+            LOG(F("front ")); LOG(cm);
+            if (!trusted)      { LOG(F(" ignored (servo ")); LOG(off); LOG(F(")\r\n")); }
+            else if (!straight && !g_crossing) { LOG(F(" close, servo ")); LOG(off); LOG(F("\r\n")); }
+            else               { LOG(F("\r\n")); }
+            if (!trusted) {
+                /* don't count it either way */
+            }
+            else if (cm == NO_ECHO_CM) {
                 /* No echo. Right after a close reading this usually means the
                  * wall is too close or at an angle that bounces the ping away,
                  * so count it. Otherwise ignore it: one dropout must not wipe
                  * out a real close reading (35, 400, 33 used to never trigger). */
-                if (g_wall_hits > 0 && g_wall_hits < 255) g_wall_hits++;
+                /* Crossing the gap: the far wall is always within range, so no
+                 * echo means it's too close or the ping bounced off at an angle. */
+                if ((g_crossing || g_wall_hits > 0) && g_wall_hits < 255) g_wall_hits++;
             }
-            else if (cm < WALL_CM) {
+            else if (cm < (g_crossing ? CROSS_WALL_CM
+                           : g_heading == 2 ? WALL_CM_DOWNHILL   /* heading 180: downhill */
+                           : WALL_CM)) {
                 if (g_wall_hits < 255) g_wall_hits++;
             }
             else {
                 g_wall_hits = 0;
             }
-            if (g_wall_hits >= WALL_HITS) {
-                start_scan(F("wall"));
+            /* First close reading: cut thrust right away instead of pushing on
+             * while the second reading confirms it. A clear reading turns it
+             * back on (full power). */
+            if (trusted) {
+                thrust_set(g_wall_hits == 0 ? THRUST_CRUISE : 0);
+            }
+            if (g_wall_hits >= (g_crossing ? CROSS_HITS : WALL_HITS)) {
+                if (g_crossing) start_halt(F("wall"));
+                else            start_scan(F("wall"));
                 break;
             }
+        }
+        if (g_crossing && in_state >= CROSS_MAX_MS) {
+            start_halt(F("cross timeout"));
+            break;
         }
         if (BUMP_ENABLED && IMU_ENABLED) {
             /* read every pass, so bumps during the ignore window are thrown away */
@@ -488,6 +639,7 @@ static void control_step()
         if (IMU_ENABLED && IMU_Spinning()) {
             /* thrust is off in SCAN, so nothing can stop a spin here */
             LOG(F("SCAN stopped: spinning\r\n"));
+            lift_set(LIFT_DUTY);
             thrust_set(THRUST_CRUISE);
             g_wall_hits = 0;
             us_restart();
@@ -519,6 +671,8 @@ static void control_step()
         break;
 
     case ST_TURN:
+        /* Keep turning, ignoring the front sensor, until the IMU says the craft
+         * is close to the new locked heading. */
         if ((IMU_ENABLED ? IMU_TurnFinished() : in_state >= NO_IMU_TURN_MS)
             || in_state >= TURN_TIMEOUT_MS) {
             if (in_state >= TURN_TIMEOUT_MS) {
@@ -532,6 +686,25 @@ static void control_step()
     case ST_RECENTRE:
         servo_write(heading_hold_angle());   /* brakes a spin right after the turn */
         if (in_state >= g_state_wait_ms) {
+            thrust_set(THRUST_CRUISE);
+            g_wall_hits = 0;
+            us_restart();
+            enter(ST_CRUISE);
+        }
+        break;
+
+    case ST_HALT:
+        if (in_state >= HALT_MS) {
+            start_turn(g_turn_right);     /* same side again: 180 deg in total */
+        }
+        break;
+
+    case ST_BAR_STOP:
+        /* fans off, servo holds where it was. Then carry on cruising: a scan or
+         * turn that the bar interrupted is dropped, the heading hold still
+         * steers to the heading the last turn set. */
+        if (in_state >= BAR_STOP_MS) {
+            lift_set(LIFT_DUTY);
             thrust_set(THRUST_CRUISE);
             g_wall_hits = 0;
             us_restart();
