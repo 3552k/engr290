@@ -33,6 +33,9 @@
 #define IMU_SPIN_CLEAR  25.0f   // deg/s: slow enough again
 #define IMU_SPIN_KD     0.5f    // servo degrees per deg/s while braking
 #define IMU_SPIN_LIMIT  60.0f   // max servo correction while braking
+static float spin_rate  = IMU_SPIN_RATE;   // changed with IMU_SetSpinBrake()
+static float spin_clear = IMU_SPIN_CLEAR;
+static float spin_kd    = IMU_SPIN_KD;
 
 #define IMU_STILL_RANGE 4.0f    // deg/s allowed during calibration
 
@@ -353,10 +356,10 @@ void IMU_Update(void) {
 
     // Spin brake on / off (with a gap between the two speeds so it doesn't flicker)
     if (calibrated) {
-        if (!spinning && fabsf(yaw_rate) > IMU_SPIN_RATE) {
+        if (!spinning && fabsf(yaw_rate) > spin_rate) {
             spinning = 1;
         }
-        else if (spinning && fabsf(yaw_rate) < IMU_SPIN_CLEAR) {
+        else if (spinning && fabsf(yaw_rate) < spin_clear) {
             spinning = 0;
             integral = 0;
             // Overshot by a lot: the shortest way back to the old target would
@@ -367,6 +370,11 @@ void IMU_Update(void) {
 }
 
 uint8_t IMU_Spinning(void) { return spinning; }
+
+void IMU_SetSpinBrake(float rate, float clear, float kd)
+{
+    spin_rate = rate; spin_clear = clear; spin_kd = kd;
+}
 
 float   IMU_Yaw(void) { return yaw; }
 float   IMU_Target(void) { return target; }
@@ -395,7 +403,7 @@ float IMU_Steer(void) {
 
     // Spinning: ignore the heading, only brake the rotation
     if (spinning) {
-        float b = IMU_STEER_SIGN * (-IMU_SPIN_KD * yaw_rate);
+        float b = IMU_STEER_SIGN * (-spin_kd * yaw_rate);
         if (b > IMU_SPIN_LIMIT)  b = IMU_SPIN_LIMIT;
         if (b < -IMU_SPIN_LIMIT) b = -IMU_SPIN_LIMIT;
         return b;

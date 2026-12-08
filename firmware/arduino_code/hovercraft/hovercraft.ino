@@ -131,6 +131,18 @@
 #define LANE_MIN_MS_DOWNHILL 0    /* same on the downhill lanes (heading 180): OFF. The
                                    * craft is fast there and reached the wall before
                                    * the timer ran out (2026-12-08).             */
+#define DH_SPIN_RATE      35.0f   /* first downhill, lane start: spin brake from this
+                                   * deg/s (normally 90) so the slope's swing is      */
+#define DH_SPIN_CLEAR     12.0f   /* countered as it starts; off again under this,   */
+#define DH_SPIN_KD        0.9f    /* this much harder (normally 0.5 servo deg per deg/s) */
+#define DH_SPIN_MS        2000    /* for this long after the turn down the lane      */
+#define VERIFY_CM_DOWNHILL 110    /* first downhill: same straight-ahead check as the 2nd
+                                   * uphill (the stop starts at 90 and it slides)  */
+#define LANE_MIN_MS_LANE3 2500    /* 2nd uphill (after the left 180): it starts near its
+                                   * right wall, and can't reach the end wall this soon */
+#define VERIFY_CM         80      /* 2nd uphill: on a wall stop, look straight down the
+                                   * lane; both readings under this = real end wall,
+                                   * else it was the side wall: carry on (2026-12-08) */
 #define LANE_MIN_MS       1200    /* after a U-turn (and at the start) the craft is at the
                                    * start of a 235 cm lane: it cannot be at the end wall
                                    * yet, so ignore the front sensor this long. Lower it if
@@ -544,6 +556,39 @@ static void start_halt(const __FlashStringHelper* why)
     enter(ST_HALT);
 }
 
+/* The 2nd uphill lane: after U-turn 2 (the left 180), not crossing. */
+static bool lane3()
+{
+    return g_heading == 0 && g_uturn_count == 2 && !g_crossing;
+}
+
+/* The first downhill lane: after U-turn 1, not crossing. */
+static bool downhill1()
+{
+    return g_heading == 2 && g_uturn_count == 1 && !g_crossing;
+}
+
+static bool     g_dh_spin_on = false;     /* sensitive spin brake active */
+static uint32_t g_dh_spin_ms = 0;
+
+static uint8_t  g_verify_n = 0;
+static uint16_t g_verify_cm[2];
+
+/* 2nd uphill wall stop: fans off, sensor straight down the LANE (servo
+ * offset by the craft's heading error), 2 readings decide (ST_VERIFY). */
+static void start_verify()
+{
+    thrust_set(0);
+    lift_set(0);
+    int16_t err = IMU_ENABLED ? (int16_t)lroundf(IMU_HeadingError()) : 0;
+    int16_t a = SERVO_CENTRE + LIFT_COMP_DEG + err;   /* look = off - err = 0 */
+    a = constrain(a, 20, 160);
+    LOG(F("VERIFY straight, servo ")); LOG(a); LOG(F("\r\n"));
+    g_verify_n = 0;
+    aim((uint8_t)a);
+    enter(ST_VERIFY);
+}
+
 /* The last lane: 2nd downhill (heading 180, after U-turn 3), not yet exiting. */
 static bool exit_lane()
 {
@@ -634,6 +679,12 @@ static void control_step()
         g_was_spinning = spinning;
     }
 
+    if (g_dh_spin_on && now - g_dh_spin_ms >= DH_SPIN_MS) {
+        IMU_SetSpinBrake(90.0f, 25.0f, 0.5f);   /* back to normal */
+        g_dh_spin_on = false;
+        LOG(F("downhill spin brake off\r\n"));
+    }
+
     switch (g_state) {
     case ST_WAIT:
         servo_write(SERVO_CENTRE + LIFT_COMP_DEG);   /* same angle as CRUISE, so it starts already compensating */
@@ -703,7 +754,8 @@ static void control_step()
                 : (cm < TURNED_CLOSE_CM);         /* real reading, not no-echo */
             off = look;                           /* the log below shows this angle */
             bool lane_young = !g_crossing && now - g_lane_start_ms
-                < (g_heading == 2 ? LANE_MIN_MS_DOWNHILL : LANE_MIN_MS);
+                < (g_heading == 2 ? LANE_MIN_MS_DOWNHILL
+                   : lane3() ? LANE_MIN_MS_LANE3 : LANE_MIN_MS);
             bool trusted = in_state >= (g_crossing ? CROSS_SETTLE_MS : CRUISE_SETTLE_MS)
                 && !lane_young
                 && (g_crossing || straight || close);
@@ -784,6 +836,7 @@ static void control_step()
                 if (g_crossing)      start_halt(F("wall"));
                 else if (g_exiting)  stop_everything(F("finished: wall"));
                 else if (exit_lane()) start_exit(F("end wall, no opening seen"));
+                else if (lane3() || downhill1()) start_verify();
                 else                 start_scan(F("wall"));
                 break;
             }
@@ -855,6 +908,12 @@ static void control_step()
                 LOG(F("turn timeout\r\n"));
             }
             aim(SERVO_CENTRE);
+            if (downhill1() && IMU_ENABLED) {
+                IMU_SetSpinBrake(DH_SPIN_RATE, DH_SPIN_CLEAR, DH_SPIN_KD);
+                g_dh_spin_on = true;
+                g_dh_spin_ms = now;
+                LOG(F("downhill spin brake on\r\n"));
+            }
             if (g_crossing) {
                 /* Into the gap crossing: the turn's arc already carries the craft
                  * toward the far wall, so coast while the servo comes back
@@ -890,6 +949,33 @@ static void control_step()
             if (!g_crossing) g_lane_start_ms = now;   /* U-turn done: a new lane starts */
             us_restart();
             enter(ST_CRUISE);
+        }
+        break;
+
+    case ST_VERIFY:
+        if (in_state < g_state_wait_ms + 300) {   /* servo moving, craft settling */
+            us_restart();
+            break;
+        }
+        if (sonar_update(g_front, cm)) {
+            g_verify_cm[g_verify_n++] = cm;
+            if (g_verify_n == 2) {
+                uint16_t vlim = downhill1() ? VERIFY_CM_DOWNHILL : VERIFY_CM;
+                bool wall = g_verify_cm[0] < vlim && g_verify_cm[1] < vlim;
+                LOG(F("verify ")); LOG(g_verify_cm[0]); LOG(F(" ")); LOG(g_verify_cm[1]);
+                if (wall) {
+                    LOG(F(" END WALL\r\n"));
+                    start_scan(F("wall, verified"));
+                }
+                else {
+                    LOG(F(" side wall, carry on\r\n"));
+                    lift_set(LIFT_DUTY);
+                    thrust_set(THRUST_CRUISE);
+                    g_wall_hits = 0;
+                    us_restart();
+                    enter(ST_CRUISE);     /* fresh closing history + settle time */
+                }
+            }
         }
         break;
 

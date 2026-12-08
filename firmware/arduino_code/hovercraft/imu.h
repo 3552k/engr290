@@ -17,6 +17,7 @@ float   IMU_Target(void);
 float   IMU_HeadingError(void);      // target - yaw, -180..+180
 float   IMU_YawRate(void);           // deg/s
 uint8_t IMU_Connected(void);
+void    IMU_SetSpinBrake(float rate, float clear, float kd); // defaults 90, 25, 0.5
 uint8_t IMU_Spinning(void);          // 1 = turning too fast: IMU_Steer() is braking the spin
 
 // Wall impact: 1 if the smoothed horizontal acceleration went over
